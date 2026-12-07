@@ -1,0 +1,110 @@
+buildscript {
+    repositories { mavenCentral() }
+    dependencies {
+        classpath 'org.ow2.asm:asm:9.11.1'
+        classpath 'org.ow2.asm:asm-commons:9.11.1'
+    }
+}
+
+plugins { id 'net.fabricmc.fabric-loom' version '1.19-SNAPSHOT' }
+
+group = project.maven_group
+version = project.mod_version
+base { archivesName = 'ventura-recovered' }
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    compileOnly files('libs/vnt2-original.jar')
+}
+
+// The raw recovered tree remains complete under src/main/java, but the source
+// recovered from several obfuscated runtime payloads is not valid Java. Compile
+// only the recoverable bootstrap and bytecode-recovery helpers; the full source
+// tree remains available for inspection under src/main/java.
+sourceSets {
+    main {
+        java {
+            setIncludes(['*.java', 'ventura/fabric/**'])
+            setExcludes(['**/*$*.java'])
+        }
+    }
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(25) }
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+    withSourcesJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 25
+    options.encoding = 'UTF-8'
+    options.compilerArgs += ['-Xlint:none', '-Xmaxerrs', '10000']
+}
+
+def restoredClasses = layout.buildDirectory.dir('restored-classes')
+tasks.register('restoreObfuscatedNames') {
+    dependsOn tasks.named('compileJava')
+    inputs.files(sourceSets.main.output.classesDirs)
+    inputs.file('recovery/vineflower-member-names.tsv')
+    inputs.file('recovery/class-semantic-map.tsv')
+    outputs.dir(restoredClasses)
+    doLast {
+        def outputRoot = restoredClasses.get().asFile
+        delete(outputRoot)
+        outputRoot.mkdirs()
+        def originalMemberNames = [:]
+        file('recovery/vineflower-member-names.tsv').eachLine('UTF-8') { line ->
+            def parts = line.split('\\t', 2)
+            if (parts.length == 2) originalMemberNames[parts[0]] = parts[1]
+        }
+        def originalClassNames = [:]
+        file('recovery/class-semantic-map.tsv').eachLine('UTF-8') { line ->
+            def parts = line.split('\\t', 2)
+            if (parts.length == 2) {
+                def packageName = parts[0].contains('/') ? parts[0].substring(0, parts[0].lastIndexOf('/')) : ''
+                def semanticInternalName = packageName ? packageName + '/' + parts[1] : parts[1]
+                originalClassNames[semanticInternalName] = parts[0]
+            }
+        }
+        def remapper = new org.objectweb.asm.commons.Remapper() {
+            @Override
+            String map(String internalName) {
+                return originalClassNames[internalName] ?: internalName.replaceAll('(^|/|\\$)O_', '$1')
+            }
+            @Override
+            String mapFieldName(String owner, String name, String descriptor) {
+                return name.startsWith('O_') ? name.substring(2) : (originalMemberNames[name] ?: name)
+            }
+            @Override
+            String mapMethodName(String owner, String name, String descriptor) {
+                return name.startsWith('O_') ? name.substring(2) : (originalMemberNames[name] ?: name)
+            }
+        }
+        sourceSets.main.output.classesDirs.files.each { inputDir ->
+            if (inputDir.exists()) {
+                fileTree(inputDir).matching { include '**/*.class' }.each { classFile ->
+                    def reader = new org.objectweb.asm.ClassReader(classFile.bytes)
+                    def writer = new org.objectweb.asm.ClassWriter(0)
+                    reader.accept(new org.objectweb.asm.commons.ClassRemapper(writer, remapper), 0)
+                    def target = new File(outputRoot, remapper.mapType(reader.className) + '.class')
+                    target.parentFile.mkdirs()
+                    target.bytes = writer.toByteArray()
+                }
+            }
+        }
+    }
+}
+
+tasks.named('jar', Jar).configure {
+    dependsOn tasks.named('restoreObfuscatedNames')
+    def restoredRoot = restoredClasses.get().asFile
+    from(zipTree('libs/vnt2-original.jar')) { exclude { details -> new File(restoredRoot, details.path).isFile() } }
+    from(restoredClasses)
+    archiveClassifier = ''
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+tasks.named('build').configure { dependsOn tasks.named('jar') }
+
